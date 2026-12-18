@@ -55,6 +55,7 @@ constexpr EcPortLayout EC_PORT_LAYOUTS[] = {
 constexpr size_t EC_PORT_LAYOUT_COUNT = sizeof(EC_PORT_LAYOUTS) / sizeof(EC_PORT_LAYOUTS[0]);
 
 constexpr int DEFAULT_SLEEP_TICKS = 10;
+constexpr int FAST_POLL_WINDOW_MS = 20;
 constexpr int DEFAULT_TIMEOUT_MS = 1000;
 
 constexpr int TRACE_BUFFER_SIZE = 160;
@@ -135,10 +136,18 @@ BuildEcPortAttempts(
 
 //--------------------------------------------------------------------------
 struct SystemEcPorts {
+	ULONGLONG started = 0;
 	bool read(USHORT port, UCHAR& value) { return PortAccess_ReadByte(port, value); }
 	bool write(USHORT port, UCHAR value) { return PortAccess_WriteByte(port, value); }
-	ULONGLONG now() { return GetTickCount64(); }
-	void pause() { Sleep(DEFAULT_SLEEP_TICKS); }
+	ULONGLONG now() {
+		ULONGLONG t = GetTickCount64();
+		if (started == 0) started = t;
+		return t;
+	}
+	void pause() {
+		ULONGLONG elapsed = (started != 0) ? (GetTickCount64() - started) : 0;
+		Sleep(elapsed < FAST_POLL_WINDOW_MS ? 1 : DEFAULT_SLEEP_TICKS);
+	}
 };
 
 bool EcFirmwareHandback(bool singleFan) {

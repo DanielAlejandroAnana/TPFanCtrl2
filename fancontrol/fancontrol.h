@@ -197,6 +197,9 @@ protected:
 	int SensorJumpHi[12];
 	int SensorFlaps[12];
 	char SensorErratic[12];
+	int SpikeFilter;
+	int SensorLastValid[12];
+	char SensorSpikePending[12];
 	char IgnoreSensors[256];
 	char MenuLabelSM1[32];
 	char MenuLabelSM2[32];
@@ -345,7 +348,17 @@ protected:
 	// power suspend and modern standby state tracking
 	bool isPowerSuspendState;
 	bool isModernS0State;
+	DWORD ecPauseUntilTick;
+	bool wakeRestorePending;
 	bool isLidClosed;
+
+	bool ShouldPauseEcPolling() const {
+		if (this->isPowerSuspendState)
+			return true;
+		if (this->ecPauseUntilTick != 0 && (LONG)(::GetTickCount() - this->ecPauseUntilTick) < 0)
+			return true;
+		return false;
+	}
 
 	// Constructor helpers
 	void InitSensorNames();

@@ -60,6 +60,10 @@ FANCONTROL::ReadConfig(const char* configfile)
 	setzero(SensorFlaps, sizeof(SensorFlaps));
 	setzero(SensorErratic, sizeof(SensorErratic));
 
+	this->SpikeFilter = 1;
+	setzero(SensorLastValid, sizeof(SensorLastValid));
+	setzero(SensorSpikePending, sizeof(SensorSpikePending));
+
 	//
 	// read from file
 	//
@@ -399,6 +403,12 @@ FANCONTROL::ReadConfig(const char* configfile)
 				continue;
 			}
 
+			// suppress single-cycle impossible temperature spikes (e.g. 119 C EC glitches)
+			if (_strnicmp(buf, "SpikeFilter=", 12) == 0) {
+				this->SpikeFilter = atoi(buf + 12);
+				continue;
+			}
+
 			if (_strnicmp(buf, "StayOnTop=", 10) == 0) {
 				this->StayOnTop = atoi(buf + 10);
 				continue;
@@ -673,7 +683,7 @@ FANCONTROL::ReadConfig(const char* configfile)
 	//
 	// display config
 	//
-	sprintf_s(buf, sizeof(buf), "  SingleFan= %d, PowerSuspendMode= %d, ModernS0Mode= %d, LidSmartLevel= %d, ErraticSensorGuard= %d", this->SingleFan, this->PowerSuspendMode, this->ModernS0Mode, this->LidSmartLevel, this->ErraticSensorGuard);
+	sprintf_s(buf, sizeof(buf), "  SingleFan= %d, PowerSuspendMode= %d, ModernS0Mode= %d, LidSmartLevel= %d, ErraticSensorGuard= %d, SpikeFilter= %d", this->SingleFan, this->PowerSuspendMode, this->ModernS0Mode, this->LidSmartLevel, this->ErraticSensorGuard, this->SpikeFilter);
 	this->Trace(buf);
 
 	if (this->IconCycle <= 0 || this->IconCycle >= 60) this->IconCycle = 1;

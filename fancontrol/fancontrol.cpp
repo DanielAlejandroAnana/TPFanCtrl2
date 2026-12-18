@@ -114,6 +114,8 @@ FANCONTROL::FANCONTROL(HINSTANCE hinstapp)
 	savedMode(-1),
 	isPowerSuspendState(false),
 	isModernS0State(false),
+	ecPauseUntilTick(0),
+	wakeRestorePending(false),
 	isLidClosed(false),
 	m_fanTimer(NULL),
 	m_titleTimer(NULL),
@@ -513,7 +515,7 @@ void FANCONTROL::StopWatchdog() {
 DWORD WINAPI FANCONTROL::WatchdogThread(LPVOID self) {
 	FANCONTROL* engine = static_cast<FANCONTROL*>(self);
 	while (::WaitForSingleObject(engine->hWatchdogStop, 1000) == WAIT_TIMEOUT) {
-		if (!engine->ActiveMode || engine->isPowerSuspendState || engine->FinalSeen || engine->m_needClose) {
+		if (!engine->ActiveMode || engine->ShouldPauseEcPolling() || engine->FinalSeen || engine->m_needClose) {
 			engine->Beat();
 			continue;
 		}
@@ -590,11 +592,13 @@ void FANCONTROL::HandleModernStandbyEvent(EVT_HANDLE hEvent) {
 		// Parse for EventID - simple string search
 		std::wstring xml(buffer.data());
 
-		if (xml.find(L"<EventID>506</EventID>") != std::wstring::npos) {
-			::PostMessage(hwndDialog, WM_POWERBROADCAST, PBT_APMSUSPEND, 0);
-		}
-		else if (xml.find(L"<EventID>507</EventID>") != std::wstring::npos) {
-			::PostMessage(hwndDialog, WM_POWERBROADCAST, PBT_APMRESUMEAUTOMATIC, 0);
+		if (this->ModernS0Mode != 2) {
+			if (xml.find(L"<EventID>506</EventID>") != std::wstring::npos) {
+				::PostMessage(hwndDialog, WM_POWERBROADCAST, PBT_APMSUSPEND, 0);
+			}
+			else if (xml.find(L"<EventID>507</EventID>") != std::wstring::npos) {
+				::PostMessage(hwndDialog, WM_POWERBROADCAST, PBT_APMRESUMEAUTOMATIC, 0);
+			}
 		}
 	}
 }
@@ -1204,7 +1208,7 @@ ULONG FANCONTROL::DlgProc(HWND hwnd, ULONG msg, WPARAM mp1, LPARAM mp2) {
 		// a client has no port access, so it hands the change to the engine
 		if (g_clientMode)
 			this->SendCommand(-1);
-		else if (!this->hThread && !this->FinalSeen && !isPowerSuspendState && !m_needClose)
+		else if (!this->hThread && !this->FinalSeen && !this->ShouldPauseEcPolling() && !m_needClose)
 			this->hThread = this->CreateThread(FANCONTROL_Thread, (ULONG)this);
 		break;
 
@@ -1317,7 +1321,7 @@ ULONG FANCONTROL::OnTimer(WPARAM timerId) {
 		// WM__GETDATA starts an EC read, so a client draws the published state instead
 		if (g_clientMode)
 			this->PullSharedState();
-		else
+		else if (!this->ShouldPauseEcPolling())
 			::PostMessage(this->hwndDialog, WM__GETDATA, 0, 0);
 
 		if (this->Log2csv == 1)
@@ -1333,7 +1337,7 @@ ULONG FANCONTROL::OnTimer(WPARAM timerId) {
 			// The engine displays RPM from its periodic sample without extra EC traffic.
 			this->ShowFanSpeed();
 		}
-		if (this->CurrentMode == 3 && this->MaxTemp > this->ManModeExitInternal) {
+		if (!this->ShouldPauseEcPolling() && this->CurrentMode == 3 && this->MaxTemp > this->ManModeExitInternal) {
 			this->ModeToDialog(2);
 			::PostMessage(this->hwndDialog, WM__GETDATA, 0, 0);
 		}
@@ -1706,6 +1710,8 @@ ULONG FANCONTROL::OnPowerBroadcast(WPARAM mp1, LPARAM mp2) {
 	if (mp1 == PBT_APMSUSPEND) {
 		if (isPowerSuspendState) return TRUE;
 		isPowerSuspendState = true;
+		wakeRestorePending = false;
+		ecPauseUntilTick = 0;
 		discardWorkerSample = hThread != NULL;
 		savedMode = CurrentModeFromDialog();
 		ModeToDialog(1);
@@ -1715,14 +1721,17 @@ ULONG FANCONTROL::OnPowerBroadcast(WPARAM mp1, LPARAM mp2) {
 	else if (mp1 == PBT_APMRESUMEAUTOMATIC) {
 		if (!isPowerSuspendState) return TRUE;
 		isPowerSuspendState = false;
+		ecPauseUntilTick = ::GetTickCount() + 3000;
 		startupChecked = false;
 		monitoredLevel = -1;
 		noRotationSince = lastCompileSample = 0;
 		LastCpuTemp = BusySamples = 0;
 		PreviousMode = 1;
-		if (!coolingFault && savedMode >= 1 && savedMode <= 5)
-			ModeToDialog(savedMode);
-		::PostMessage(hwndDialog, WM__GETDATA, 0, 0);
+		setzero(SensorSpikePending, sizeof(SensorSpikePending));
+		wakeRestorePending = (!coolingFault && savedMode >= 1 && savedMode <= 5);
+		if (wakeRestorePending)
+			ModeToDialog(1);
+		this->Trace("System resume detected, deferring EC polling (3s)");
 	}
 	else if (mp1 == PBT_POWERSETTINGCHANGE) {
 		POWERBROADCAST_SETTING* pbs = (POWERBROADCAST_SETTING*)mp2;
@@ -1764,11 +1773,10 @@ ULONG FANCONTROL::OnPowerBroadcast(WPARAM mp1, LPARAM mp2) {
 				this->Trace("Lid open detected");
 
 				if (this->PowerSuspendMode != 4) {
-					if (this->savedMode != -1 && this->savedMode != this->CurrentMode) {
-						::Sleep(5000);
-						this->ModeToDialog(this->savedMode);
-						::Sleep(1000);
-						this->Trace("Restored saved mode");
+					if (!coolingFault && this->savedMode >= 1 && this->savedMode <= 5 && this->savedMode != this->CurrentMode) {
+						this->ecPauseUntilTick = ::GetTickCount() + 3000;
+						this->wakeRestorePending = true;
+						this->Trace("Lid open detected, deferring mode restore (3s)");
 					}
 				}
 
@@ -1815,14 +1823,19 @@ ULONG FANCONTROL::OnNewData(WPARAM mp1) {
 	}
 	if (discardWorkerSample) {
 		discardWorkerSample = false;
-		if (!isPowerSuspendState) ::PostMessage(hwndDialog, WM__GETDATA, 0, 0);
+		if (!this->ShouldPauseEcPolling()) ::PostMessage(hwndDialog, WM__GETDATA, 0, 0);
 		return 0;
 	}
-	if (isPowerSuspendState) return 0;
+	if (this->ShouldPauseEcPolling()) return 0;
 	if (mp1) {
 		ReadErrorCount = 0;
 		stallWriteFailingSince = 0;
 		bool applied = HandleData();
+		if (wakeRestorePending && !coolingFault && MaxTemp > 0 && MaxTemp <= 110 && savedMode >= 1 && savedMode <= 5) {
+			ModeToDialog(savedMode);
+			wakeRestorePending = false;
+			this->Trace("Restored saved mode after wake");
+		}
 		if (!g_clientMode && ActiveMode && !applied)
 			 FailToMax("Invalid cooling sample or fan command failed");
 			else

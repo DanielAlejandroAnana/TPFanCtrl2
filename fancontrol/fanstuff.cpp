@@ -115,6 +115,34 @@ bool FANCONTROL::HandleData(void) {
 					continue;
 			}
 
+			// Suppress single-cycle impossible jumps (e.g. phantom 119 C / 0x77 EC glitches)
+			// before rawSafetyTemp and MaxTemp are evaluated. A sustained rise is accepted on the next cycle.
+			if (this->SpikeFilter) {
+				int lastValid = this->SensorLastValid[i];
+				bool looksLikeSpike = (lastValid > 0)
+					? ((isens - lastValid) >= 25 || (isens >= 110 && lastValid < 95))
+					: (isens >= 110);
+
+				if (looksLikeSpike && !this->SensorSpikePending[i]) {
+					this->SensorSpikePending[i] = 1;
+					if (!g_clientMode) {
+						char sbuf[96];
+						sprintf_s(sbuf, sizeof(sbuf), "Ignoring single-cycle spike on %s: %d -> %d",
+							this->State.SensorName[i], lastValid, isens);
+						this->Trace(sbuf);
+					}
+					if (lastValid > 0)
+						isens = lastValid;
+					else
+						continue;
+				}
+				else {
+					this->SensorSpikePending[i] = 0;
+					if (isens > 0 && isens < 128)
+						this->SensorLastValid[i] = isens;
+				}
+			}
+
 			if (isens < 128) rawSafetyTemp = __max(rawSafetyTemp, isens);
 			int ioffs = this->SensorOffset[i].offs;
 
@@ -345,8 +373,9 @@ bool FANCONTROL::HandleData(void) {
 	FCSHARED* shared = SharedState();
 	int requestedMode = -1;
 	if (coolingFault && shared && shared->cmdSeq != LastCmdSeq) {
-		const bool fresh = packageRequired && CoolingTemperature(State.Sensors[0], packageC,
-		    State.ecAt, packageAt, GetTickCount64()) > 0;
+		const bool fresh = (packageRequired
+			? CoolingTemperature(State.Sensors[0], packageC, State.ecAt, packageAt, GetTickCount64())
+			: static_cast<unsigned char>(State.Sensors[0])) > 0;
 		if ((shared->cmdMode == 4 || shared->cmdMode == 5) && shared->cmdSmart == -1 &&
 		    fresh && biosConfirmed && static_cast<unsigned char>(State.FanCtrl) == 0x80) {
 			coolingFault = false;
@@ -1224,12 +1253,14 @@ bool FANCONTROL::SampleMatch(FCSTATE* smp1, FCSTATE* smp2) {
 	// match for identical fanctrl settings
 	if (smp1->FanCtrl != smp2->FanCtrl) return false;
 
-	// insert any further match criteria here:
-	// -----------------------
-	//
-	// if (......) ......
-	//
-	// -----------------------
+	for (int i = 0; i < 12; i++) {
+		unsigned char a = static_cast<unsigned char>(smp1->Sensors[i]);
+		unsigned char b = static_cast<unsigned char>(smp2->Sensors[i]);
+		if (a != 0 && a != 0x80 && b != 0 && b != 0x80) {
+			if (abs(static_cast<int>(a) - static_cast<int>(b)) >= 20)
+				return false;
+		}
+	}
 
 	return true;
 }
