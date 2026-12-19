@@ -1,5 +1,8 @@
 name: Fan control
-on: [push, pull_request]
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
 permissions:
   contents: read
 jobs:
@@ -9,36 +12,49 @@ jobs:
         os: [windows-latest, ubuntu-latest]
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v4
-      - run: cmake -S tests -B build-tests -DCMAKE_BUILD_TYPE=Debug
-      - run: cmake --build build-tests --config Debug
-      - run: ctest --test-dir build-tests -C Debug --verbose
-      - if: runner.os == 'Windows'
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Configure tests
+        run: cmake -S tests -B build-tests -DCMAKE_BUILD_TYPE=Debug
+
+      - name: Build tests
+        run: cmake --build build-tests --config Debug
+        
+      - name: Run tests
+        run: ctest --test-dir build-tests -C Debug --verbose
+
+      - name: Build Windows application
+        if: runner.os == 'Windows'
         shell: pwsh
         run: |
           $msbuild = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products '*' -find 'MSBuild\Current\Bin\MSBuild.exe' | Select-Object -First 1
           & $msbuild fancontrol/fancontrol.sln /p:Configuration=Release /p:Platform=Win32 /p:PlatformToolset=v143
           exit $LASTEXITCODE
+
       - name: Build simulated EC DLL for the Windows service
         if: runner.os == 'Windows' && github.event_name == 'pull_request'
         run: |
           cmake -S tests/service -B service-fixture -A Win32
           cmake --build service-fixture --config Release
+
       - name: Exercise the release executable as a Windows service
         if: runner.os == 'Windows' && github.event_name == 'pull_request'
         timeout-minutes: 12
         shell: pwsh
         run: ./tests/service/exercise.ps1 -Engine ./fancontrol/Release/TPFanControl.exe -Simulator ./service-fixture/Release/TVicPort.dll -OutputDir ./service-evidence
+
       - name: Save service readings and event logs
         if: always() && runner.os == 'Windows' && github.event_name == 'pull_request'
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: windows-service-evidence
           path: service-evidence/
           retention-days: 14
+
       - name: Save the verified Windows engine for hardware validation
         if: success() && runner.os == 'Windows' && github.event_name == 'pull_request'
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: windows-engine
           path: fancontrol/Release/TPFanControl.exe
